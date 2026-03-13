@@ -82,6 +82,8 @@ skyrl-train = [
     "debugpy==1.8.0",
     "hf_transfer",
     "wandb",
+    "opentelemetry-api",
+    "opentelemetry-sdk",
     "datasets>=4.0.0",
     "tensordict",
     "jaxtyping",

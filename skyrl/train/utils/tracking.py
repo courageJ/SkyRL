@@ -30,7 +30,7 @@ from skyrl.train.config import SkyRLTrainConfig, get_config_as_dict
 
 # TODO(tgriggs): Test all backends.
 class Tracking:
-    supported_backends = ["wandb", "mlflow", "swanlab", "tensorboard", "console"]
+    supported_backends = ["wandb", "mlflow", "swanlab", "tensorboard", "console", "otel"]
 
     def __init__(
         self,
@@ -76,6 +76,9 @@ class Tracking:
 
         if "tensorboard" in backends:
             self.logger["tensorboard"] = _TensorboardAdapter()
+
+        if "otel" in backends:
+            self.logger["otel"] = _OtelAdapter(project_name, experiment_name, config)
 
         if "console" in backends:
             self.console_logger = ConsoleLogger()
@@ -131,6 +134,79 @@ class ConsoleLogger:
         elif isinstance(obj, tuple):
             return tuple(ConsoleLogger.stringify_floats(v) for v in obj)
         return obj
+
+
+class _OtelAdapter:
+    def __init__(self, project_name, experiment_name, config: Optional[Union[SkyRLTrainConfig, DictConfig]] = None):
+        import os
+        from opentelemetry import metrics
+        from opentelemetry.sdk.metrics import MeterProvider
+        from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader, ConsoleMetricExporter
+        from opentelemetry.sdk.resources import Resource
+
+        # Standard dictionary mapping from comparison.md
+        self.mapping = {
+            "generate/avg_num_tokens": "rl.rollout.tokens.avg",
+            "generate/min_num_tokens": "rl.rollout.tokens.min",
+            "generate/max_num_tokens": "rl.rollout.tokens.max",
+            "reward/avg_raw_reward": "rl.reward.raw.avg",
+            "reward/mean_positive_reward": "rl.reward.positive.mean",
+            "loss/avg_kl": "rl.loss.kl.avg",
+            "loss/avg_kl_max": "rl.loss.kl.max",
+            "loss/avg_raw_advantages": "rl.loss.advantage.avg",
+            "loss/avg_final_rewards": "rl.loss.reward.final.avg",
+            "async/staleness_mean": "rl.async.staleness.mean",
+            "async/staleness_max": "rl.async.staleness.max",
+            "async/staleness_violation_count": "rl.async.staleness.violations",
+        }
+
+        resource = Resource.create({
+            "rl.project": project_name,
+            "rl.experiment": experiment_name,
+            "rl.run_id": experiment_name,
+        })
+
+        # Exporter chooses: OTLP or Console. Default to Console for safe verification.
+        exporter = ConsoleMetricExporter()
+        # You can toggle this via env variable if OTLP is needed
+        if os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT"):
+             try:
+                 from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+                 exporter = OTLPMetricExporter()
+             except ImportError:
+                 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+                 exporter = OTLPMetricExporter()
+
+        self.provider = MeterProvider(
+            resource=resource,
+            metric_readers=[PeriodicExportingMetricReader(exporter)]
+        )
+        self.meter = self.provider.get_meter("skyrl")
+        self.instruments = {}
+
+    def log(self, data, step):
+        # We append the 'step' as an attribute for dashboard queries
+        attributes = {"step": str(step)}
+        for key, value in data.items():
+            if not isinstance(value, (int, float)):
+                continue
+
+            otel_name = self.mapping.get(key, key.replace("/", "."))
+
+            if otel_name not in self.instruments:
+                try:
+                    # Use set-capable Gauge for snapshot metrics
+                    self.instruments[otel_name] = self.meter.create_gauge(otel_name)
+                except AttributeError:
+                    # fallback or ignore
+                    continue
+
+            # Record value
+            if otel_name in self.instruments:
+                self.instruments[otel_name].set(value, attributes)
+
+    def finish(self):
+        self.provider.shutdown()
 
 
 class _TensorboardAdapter:
